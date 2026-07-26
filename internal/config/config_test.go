@@ -46,3 +46,55 @@ func TestGetItem(t *testing.T) {
 		t.Error("absent section should report ok=false")
 	}
 }
+
+func TestBuildVariables(t *testing.T) {
+	c := New()
+	if err := c.SetVariable("x", "1", false); err != nil {
+		t.Fatal(err)
+	}
+	if v, ok := c.GetVariable("x"); !ok || v != "1" {
+		t.Errorf("GetVariable x = %v, %v", v, ok)
+	}
+	// duplicate set without override errors; value unchanged
+	if err := c.SetVariable("x", "2", false); err == nil {
+		t.Error("duplicate set without override should error")
+	}
+	if v, _ := c.GetVariable("x"); v != "1" {
+		t.Errorf("value changed after failed set: %v", v)
+	}
+	// override works
+	if err := c.SetVariable("x", "2", true); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := c.GetVariable("x"); v != "2" {
+		t.Errorf("override didn't take: %v", v)
+	}
+	// undeclared read
+	if _, ok := c.GetVariable("nope"); ok {
+		t.Error("undeclared variable reported present")
+	}
+}
+
+func TestDefines(t *testing.T) {
+	c := New()
+	c.SetVariable("flag", "0", false)
+	if err := c.ApplyDefines([]string{"flag=1"}); err != nil {
+		t.Fatal(err)
+	}
+	if v, _ := c.GetVariable("flag"); v != "1" {
+		t.Errorf("--define didn't win: %v", v)
+	}
+	if err := c.ValidateDefines(); err != nil {
+		t.Errorf("validate rejected a declared override: %v", err)
+	}
+	// undeclared --define fails validation
+	c2 := New()
+	c2.ApplyDefines([]string{"undeclared=1"})
+	if err := c2.ValidateDefines(); err == nil {
+		t.Error("undeclared --define should fail validation")
+	}
+	// malformed --define
+	if err := New().ApplyDefines([]string{"noequals"}); err == nil {
+		t.Error("malformed --define should error")
+	}
+}

@@ -106,7 +106,7 @@ func fileOptions() *syntax.FileOptions {
 // LoadConfigFile evaluates a BLADE_ROOT / blade.conf, recording its
 // configuration calls. No targets are expected.
 func (l *Loader) LoadConfigFile(pathname string) error {
-	pre := starlark.StringDict{"blade": bladectx.ConfigModule()}
+	pre := starlark.StringDict{"blade": bladectx.ConfigModule(l.Config)}
 	l.addConfigBuiltins(pre)
 	pre["enable_if"] = enableIfBuiltin()
 	pre["load_value"] = l.loadValueBuiltin()
