@@ -374,14 +374,32 @@ func (t *timing) report(nodes int) {
 // loadGraph loads BLADE_ROOT config and resolves the dependency graph for the
 // given target patterns (no ninja generation, no vcpkg install). Shared by plan
 // (which then generates) and Query (which only inspects the graph).
+// cliDefines holds this invocation's `--define name=value` overrides, set once at
+// startup (SetDefines). It is a process-global because it is an immutable CLI
+// input applied uniformly to every workspace load, like os.Args -- threading it
+// through every load entry point (build/test/hdr-check/query) would be noise.
+var cliDefines []string
+
+// SetDefines records the command-line --define overrides for this invocation.
+func SetDefines(defines []string) { cliDefines = defines }
+
 func loadGraph(root string, targets []string, buildDir string) (*loader.Loader, *graph.Graph, []string, error) {
 	l := loader.New(root)
 	l.BuildDir = buildDir // the build-dir mirror must match the actual output tree
+	// --define overrides must be in effect before BLADE_ROOT runs (so a
+	// config-phase get_variable sees them); the declared-variable check runs
+	// after, once BLADE_ROOT has had a chance to set_variable().
+	if err := l.Config.ApplyDefines(cliDefines); err != nil {
+		return nil, nil, nil, err
+	}
 	bladeRoot := filepath.Join(root, "BLADE_ROOT")
 	if _, err := os.Stat(bladeRoot); err == nil {
 		if err := l.LoadConfigFile(bladeRoot); err != nil {
 			return nil, nil, nil, fmt.Errorf("BLADE_ROOT: %w", err)
 		}
+	}
+	if err := l.Config.ValidateDefines(); err != nil {
+		return nil, nil, nil, err
 	}
 	b := graph.NewBuilder(l)
 	// cc_test / cc_benchmark link their framework (gtest / google-benchmark) from

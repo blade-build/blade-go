@@ -52,12 +52,13 @@ func HostArch() string {
 	}
 }
 
-// commonMembers are the `blade.*` members available in both phases.
+// commonMembers are the `blade.*` members available in both phases. getenv is
+// NOT here: it is config-phase only and added per-phase (a helpful error in the
+// build phase) by ConfigModule / BuildModule.
 func commonMembers() starlark.StringDict {
 	return starlark.StringDict{
 		"host_os":   starlark.String(HostOS()),
 		"host_arch": starlark.String(HostArch()),
-		"getenv":    starlark.NewBuiltin("blade.getenv", getenv),
 		"path":      pathModule(),
 	}
 }
@@ -65,14 +66,73 @@ func commonMembers() starlark.StringDict {
 // ConfigModule returns the `blade` value for the config phase (BLADE_ROOT /
 // blade.conf). It deliberately omits cc_toolchain: like Blade, the toolchain
 // isn't chosen yet, so config code must reach it through a deferred
-// `lambda blade: ...`, whose body runs in the build phase.
-func ConfigModule() starlark.Value {
-	return starlarkstruct.FromStringDict(starlarkstruct.Default, commonMembers())
+// `lambda blade: ...`, whose body runs in the build phase. It adds set_variable
+// (config-phase only) and get_variable, backed by store (the Config).
+func ConfigModule(store VariableStore) starlark.Value {
+	members := commonMembers()
+	members["getenv"] = getenvBuiltin(true) // config phase: env access allowed
+	members["set_variable"] = setVariableBuiltin(store)
+	members["get_variable"] = getVariableBuiltin(store)
+	return starlarkstruct.FromStringDict(starlarkstruct.Default, members)
 }
 
 // ConfigGetter reads a configuration item, backing blade.config.get_item.
 type ConfigGetter interface {
 	GetItem(section, item string) (any, bool)
+}
+
+// VariableStore backs blade.set_variable / blade.get_variable. *config.Config
+// implements it (and ConfigGetter), which is what all callers pass.
+type VariableStore interface {
+	SetVariable(name string, value any, override bool) error
+	GetVariable(name string) (any, bool)
+}
+
+// setVariableBuiltin implements blade.set_variable(name, value, override=False).
+// It is only exposed in the config phase (ConfigModule), so a BUILD file calling
+// it gets a Starlark "no attribute set_variable" error -- env/config-derived
+// values reach BUILD files through get_variable, never set_variable.
+func setVariableBuiltin(store VariableStore) *starlark.Builtin {
+	return starlark.NewBuiltin("blade.set_variable", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		var name string
+		var value starlark.Value
+		override := false
+		if err := starlark.UnpackArgs(b.Name(), args, kwargs, "name", &name, "value", &value, "override?", &override); err != nil {
+			return nil, err
+		}
+		if store == nil {
+			return nil, fmt.Errorf("blade.set_variable is unavailable in this context")
+		}
+		if err := store.SetVariable(name, value, override); err != nil {
+			return nil, err
+		}
+		return starlark.None, nil
+	})
+}
+
+// getVariableBuiltin implements blade.get_variable(name, default=...). Reading an
+// undeclared name without a default is an error (a typo fails loudly instead of
+// silently yielding None); a command-line --define wins over the declared value.
+func getVariableBuiltin(store VariableStore) *starlark.Builtin {
+	return starlark.NewBuiltin("blade.get_variable", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		var name string
+		var deflt starlark.Value // nil when no default is passed
+		if err := starlark.UnpackArgs(b.Name(), args, kwargs, "name", &name, "default?", &deflt); err != nil {
+			return nil, err
+		}
+		if store != nil {
+			if v, ok := store.GetVariable(name); ok {
+				if sv, ok := v.(starlark.Value); ok {
+					return sv, nil // stored a Starlark value (from set_variable)
+				}
+				return GoToStarlark(v), nil // e.g. a --define string
+			}
+		}
+		if deflt != nil {
+			return deflt, nil
+		}
+		return nil, fmt.Errorf("variable %q is not declared; declare it in BLADE_ROOT with blade.set_variable(%q, ...)", name, name)
+	})
 }
 
 // BuildModule returns the `blade` value for the build phase (BUILD files and
@@ -90,6 +150,10 @@ func BuildModule(pkg, buildDir string, cfg ConfigGetter) starlark.Value {
 	members["current_source_dir"] = pkgDirBuiltin("blade.current_source_dir", "", pkg)
 	members["current_target_dir"] = pkgDirBuiltin("blade.current_target_dir", buildDir, pkg)
 	members["config"] = configModule(cfg)
+	// getenv errors in the build phase (with a pointer to variables); get_variable
+	// is available (set_variable is not -- config phase only).
+	members["getenv"] = getenvBuiltin(false)
+	members["get_variable"] = getVariableBuiltin(varStore(cfg))
 	// blade.workspace.build_dir -- flare's cc_config extra_incs lambda uses it
 	// ('%s/thirdparty/' % blade.workspace.build_dir). Without it the lambda
 	// throws and every extra_incs (incl. the global -Ithirdparty) is dropped.
@@ -101,6 +165,15 @@ func BuildModule(pkg, buildDir string, cfg ConfigGetter) starlark.Value {
 		return starlark.False, nil
 	})
 	return starlarkstruct.FromStringDict(starlarkstruct.Default, members)
+}
+
+// varStore returns cfg as a VariableStore if it is one (the concrete *config.Config
+// always is), else nil so get_variable reports the variable as undeclared.
+func varStore(cfg ConfigGetter) VariableStore {
+	if vs, ok := cfg.(VariableStore); ok {
+		return vs
+	}
+	return nil
 }
 
 func configModule(cfg ConfigGetter) starlark.Value {
@@ -249,16 +322,28 @@ func pkgDirBuiltin(name, prefix, staticPkg string) *starlark.Builtin {
 }
 
 // getenv(name, default=None) reads an environment variable.
-func getenv(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
-	var name string
-	var def starlark.Value = starlark.None
-	if err := starlark.UnpackArgs(b.Name(), args, kwargs, "name", &name, "default?", &def); err != nil {
-		return nil, err
-	}
-	if v, ok := os.LookupEnv(name); ok {
-		return starlark.String(v), nil
-	}
-	return def, nil
+// getenvBuiltin implements blade.getenv(name, default=None). It is config-phase
+// only (matching Blade): reading the environment from a BUILD file or a deferred
+// config lambda -- both build phase -- errors, so env dependencies live in one
+// auditable file (BLADE_ROOT) and BUILD files stay hermetic. The build-phase
+// bridge is blade.set_variable / blade.get_variable.
+func getenvBuiltin(configPhase bool) *starlark.Builtin {
+	return starlark.NewBuiltin("blade.getenv", func(_ *starlark.Thread, b *starlark.Builtin, args starlark.Tuple, kwargs []starlark.Tuple) (starlark.Value, error) {
+		if !configPhase {
+			return nil, fmt.Errorf("blade.getenv() is only available during BLADE_ROOT config phase; " +
+				"to use an env-derived value in BUILD, publish it in BLADE_ROOT with " +
+				"blade.set_variable(name, blade.getenv(...)) and read it with blade.get_variable(name)")
+		}
+		var name string
+		var def starlark.Value = starlark.None
+		if err := starlark.UnpackArgs(b.Name(), args, kwargs, "name", &name, "default?", &def); err != nil {
+			return nil, err
+		}
+		if v, ok := os.LookupEnv(name); ok {
+			return starlark.String(v), nil
+		}
+		return def, nil
+	})
 }
 
 func pathModule() starlark.Value {

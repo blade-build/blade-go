@@ -110,12 +110,13 @@ type buildFlags struct {
 	noBuild   bool
 	stopAfter string
 	profile   string
-	hdrCheck  string // header inclusion check: off|warn|error
-	debugInfo string // debug-info level: no|low|mid|high ("" = project default)
-	sanitizer string // --sanitizer set (comma-separated: address,thread,undefined,leak,memory)
-	coverage  bool   // --coverage: instrument for gcov coverage
-	ccUndef   bool   // --cc-check-undefined: force-enable the undefined-symbol check
-	noCcUndef bool   // --no-cc-check-undefined: force-disable it
+	hdrCheck  string   // header inclusion check: off|warn|error
+	debugInfo string   // debug-info level: no|low|mid|high ("" = project default)
+	sanitizer string   // --sanitizer set (comma-separated: address,thread,undefined,leak,memory)
+	coverage  bool     // --coverage: instrument for gcov coverage
+	ccUndef   bool     // --cc-check-undefined: force-enable the undefined-symbol check
+	noCcUndef bool     // --no-cc-check-undefined: force-disable it
+	defines   []string // -D/--define name=value: override BLADE_ROOT build variables
 }
 
 // ccUndefOverride resolves the two toggle flags to "true"/"false"/"" (config).
@@ -144,6 +145,7 @@ func (bf *buildFlags) register(c *cobra.Command) {
 	f.BoolVar(&bf.coverage, "coverage", false, "instrument for gcov coverage; `blade test --coverage` reports via gcovr")
 	f.BoolVar(&bf.ccUndef, "cc-check-undefined", false, "force-enable the cc_library undefined-symbol check")
 	f.BoolVar(&bf.noCcUndef, "no-cc-check-undefined", false, "force-disable the cc_library undefined-symbol check")
+	f.StringArrayVarP(&bf.defines, "define", "D", nil, "override a BLADE_ROOT-declared build variable (blade.set_variable); repeatable, read in BUILD via blade.get_variable(NAME)")
 
 	// Blade's boolean (store_true) flags that blade-go doesn't act on: declare
 	// them (hidden) so they parse as booleans and don't swallow a following
@@ -230,6 +232,7 @@ func newBuildCmd() *cobra.Command {
 				return err
 			}
 			run, nargs := bf.ninja()
+			build.SetDefines(bf.defines)
 			ninjaFile, err := build.Build(root, targets, build.Options{RunNinja: run, NinjaArgs: nargs, Profile: bf.profile, DebugInfo: bf.debugInfo, Sanitizers: sans, Coverage: bf.coverage})
 			if err != nil {
 				return err
@@ -345,6 +348,7 @@ func newTestCmd() *cobra.Command {
 					fmt.Print(r.Output)
 				}
 			}
+			build.SetDefines(bf.defines)
 			results, err := build.Test(root, targets, build.Options{NinjaArgs: nargs, FullTest: fullTest, TestJobs: testJobs, Profile: bf.profile, DebugInfo: bf.debugInfo, Sanitizers: sans, Coverage: bf.coverage}, print)
 			if err != nil {
 				return err
@@ -415,6 +419,7 @@ func newRunCmd() *cobra.Command {
 				return err
 			}
 			_, nargs := bf.ninja()
+			build.SetDefines(bf.defines)
 			code, err := build.Run(root, target, progArgs, build.Options{NinjaArgs: nargs, Profile: bf.profile, DebugInfo: bf.debugInfo, Sanitizers: sans, Coverage: bf.coverage})
 			if err != nil {
 				return err

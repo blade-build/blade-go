@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/blade-build/blade-go/internal/config"
+
 	"go.starlark.net/starlark"
 	"go.starlark.net/syntax"
 )
@@ -24,14 +26,14 @@ func TestHostInfo(t *testing.T) {
 	if HostOS() == "" || HostArch() == "" {
 		t.Fatal("HostOS/HostArch must be non-empty")
 	}
-	m := ConfigModule()
+	m := ConfigModule(config.New())
 	if got := eval(t, m, "blade.host_os"); string(got.(starlark.String)) != HostOS() {
 		t.Errorf("blade.host_os=%v", got)
 	}
 }
 
 func TestPathModule(t *testing.T) {
-	m := ConfigModule()
+	m := ConfigModule(config.New())
 	cases := map[string]string{
 		`blade.path.join('a', 'b', 'c')`:    "a/b/c",
 		`blade.path.dirname('a/b/c.cc')`:    "a/b",
@@ -53,7 +55,7 @@ func TestPathModule(t *testing.T) {
 func TestGetenv(t *testing.T) {
 	os.Setenv("BLADE_GO_TEST_ENV", "yes")
 	defer os.Unsetenv("BLADE_GO_TEST_ENV")
-	m := ConfigModule()
+	m := ConfigModule(config.New())
 	if got := eval(t, m, `blade.getenv('BLADE_GO_TEST_ENV')`); string(got.(starlark.String)) != "yes" {
 		t.Errorf("getenv set=%v", got)
 	}
@@ -83,7 +85,7 @@ func TestPathExistsRelAbs(t *testing.T) {
 	if err := os.WriteFile(dir+"/f.txt", nil, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	m := ConfigModule()
+	m := ConfigModule(config.New())
 	bind := starlark.StringDict{"blade": m, "d": starlark.String(dir)}
 	thread := &starlark.Thread{Name: "t"}
 	run := func(expr string) starlark.Value {
@@ -113,7 +115,7 @@ func TestPathExistsRelAbs(t *testing.T) {
 func TestPathJoinRejectsNonString(t *testing.T) {
 	thread := &starlark.Thread{Name: "t"}
 	_, err := starlark.EvalOptions(&syntax.FileOptions{}, thread, "t.star",
-		`blade.path.join('a', 3)`, starlark.StringDict{"blade": ConfigModule()})
+		`blade.path.join('a', 3)`, starlark.StringDict{"blade": ConfigModule(config.New())})
 	if err == nil {
 		t.Fatal("expected join to reject a non-string argument")
 	}
@@ -128,7 +130,7 @@ func TestConfigModuleHasNoToolchain(t *testing.T) {
 	// Mirrors Blade: cc_toolchain is not available in the config phase.
 	thread := &starlark.Thread{Name: "test"}
 	_, err := starlark.EvalOptions(&syntax.FileOptions{}, thread, "t.star",
-		"blade.cc_toolchain", starlark.StringDict{"blade": ConfigModule()})
+		"blade.cc_toolchain", starlark.StringDict{"blade": ConfigModule(config.New())})
 	if err == nil {
 		t.Fatal("expected cc_toolchain to be absent in the config phase")
 	}
@@ -184,5 +186,58 @@ func TestGoToStarlark(t *testing.T) {
 		if out.String() != c.want {
 			t.Errorf("GoToStarlark(%v): %s = %s, want %s", c.in, c.expr, out, c.want)
 		}
+	}
+}
+
+func evalRaw(m starlark.Value, expr string) (starlark.Value, error) {
+	return starlark.EvalOptions(&syntax.FileOptions{}, &starlark.Thread{Name: "t"}, "t.star", expr,
+		starlark.StringDict{"blade": m})
+}
+
+func TestBuildVariables(t *testing.T) {
+	cfg := config.New()
+	cm := ConfigModule(cfg)
+	bm := BuildModule("pkg", "build_release", cfg)
+
+	// Config phase: set, then read (in both modules -- same store).
+	if _, err := evalRaw(cm, "blade.set_variable('x', '1')"); err != nil {
+		t.Fatalf("config set_variable: %v", err)
+	}
+	if got := eval(t, cm, "blade.get_variable('x')"); got.(starlark.String) != "1" {
+		t.Errorf("config get = %v", got)
+	}
+	if got := eval(t, bm, "blade.get_variable('x')"); got.(starlark.String) != "1" {
+		t.Errorf("build get = %v", got)
+	}
+
+	// set_variable is config-phase only: absent from the BUILD module.
+	if _, err := evalRaw(bm, "blade.set_variable('y', '1')"); err == nil {
+		t.Error("set_variable should be unavailable in BUILD phase")
+	}
+
+	// undeclared read: error without default, value with default.
+	if _, err := evalRaw(bm, "blade.get_variable('nope')"); err == nil {
+		t.Error("undeclared get without default should error")
+	}
+	if got := eval(t, bm, "blade.get_variable('nope', 'dflt')"); got.(starlark.String) != "dflt" {
+		t.Errorf("default not honored: %v", got)
+	}
+
+	// --define wins over the declared value.
+	cfg.ApplyDefines([]string{"x=99"})
+	if got := eval(t, bm, "blade.get_variable('x')"); got.(starlark.String) != "99" {
+		t.Errorf("--define did not win: %v", got)
+	}
+}
+
+func TestGetenvIsConfigPhaseOnly(t *testing.T) {
+	cfg := config.New()
+	// config phase: getenv works
+	if _, err := evalRaw(ConfigModule(cfg), "blade.getenv('PATH', 'x')"); err != nil {
+		t.Errorf("config-phase getenv errored: %v", err)
+	}
+	// build phase: getenv errors (points to variables)
+	if _, err := evalRaw(BuildModule("p", "b", cfg), "blade.getenv('PATH', 'x')"); err == nil {
+		t.Error("build-phase getenv should error")
 	}
 }
